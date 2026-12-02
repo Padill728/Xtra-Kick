@@ -269,4 +269,21 @@ else:
     MAIN.write_text(main, encoding="utf-8")
     print("MainActivity parcheado.")
 
+# ---------------------------------------------------------------- GridRecyclerView
+GRID = BASE / "view" / "GridRecyclerView.kt"
+grid = GRID.read_text(encoding="utf-8")
+if "TvFocus.isTelevision" in grid:
+    print("GridRecyclerView ya tiene el parche; se omite.")
+else:
+    grid = replace_once(
+        grid,
+        'private val landscapeColumns = prefs.getString(AppConstants.LANDSCAPE_COLUMN_COUNT, "2")!!.toInt()',
+        'private val landscapeColumns = prefs.getString(AppConstants.LANDSCAPE_COLUMN_COUNT, "2")!!.toInt().let {\n'
+        '        if (com.xtrakick.app.ui.common.TvFocus.isTelevision(context)) maxOf(it, 4) else it\n'
+        '    }',
+        "grid columns",
+    )
+    GRID.write_text(grid, encoding="utf-8")
+    print("GridRecyclerView parcheado (mínimo 4 columnas en TV).")
+
 print("Listo.")
