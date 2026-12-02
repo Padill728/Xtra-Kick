@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Soporte de control remoto (D-pad) para Android TV en Xtra-Kick.
+"""Soporte de Android TV para Xtra-Kick (versión 2).
 
 Se ejecuta desde la raíz del repositorio, antes de compilar:
     python3 .github/tv_patch.py
 
 Cambios:
-  1. PlayerFragment: con el control remoto, la primera tecla muestra los controles
-     y las flechas mueven el foco entre los botones (con resaltado visible).
-  2. MainActivity: envía las teclas del control al reproductor.
-Si un punto de anclaje no se encuentra, el script falla con un mensaje claro.
+  1. Archivo nuevo TvFocus.kt: resalta con un marco ámbar (y agranda un poco los
+     elementos pequeños) lo que está seleccionado con el control remoto, en TODAS
+     las pantallas de la actividad principal, incluidos reproductor y multiview.
+  2. PlayerFragment: la primera tecla muestra los controles y las flechas mueven la
+     selección entre botones; OK pulsa el botón seleccionado.
+  3. MainActivity: envía las teclas del control al reproductor e instala el resaltado.
+Solo se activa en dispositivos de TV. Si un ancla no se encuentra, falla con mensaje claro.
 """
 import sys
 from pathlib import Path
@@ -16,6 +19,7 @@ from pathlib import Path
 BASE = Path("app/src/main/java/com/xtrakick/app/ui")
 PLAYER = BASE / "player" / "PlayerFragment.kt"
 MAIN = BASE / "main" / "MainActivity.kt"
+TVFOCUS = BASE / "common" / "TvFocus.kt"
 
 
 def replace_once(text: str, anchor: str, new: str, label: str) -> str:
@@ -25,20 +29,96 @@ def replace_once(text: str, anchor: str, new: str, label: str) -> str:
     return text.replace(anchor, new, 1)
 
 
+# ---------------------------------------------------------------- TvFocus.kt (nuevo)
+TVFOCUS_SRC = '''package com.xtrakick.app.ui.common
+
+import android.app.Activity
+import android.app.UiModeManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.view.View
+import androidx.recyclerview.widget.RecyclerView
+import java.lang.ref.WeakReference
+
+/** Resaltado visible del elemento seleccionado con el control remoto (Android TV). */
+object TvFocus {
+    private var lastView: WeakReference<View>? = null
+    private var lastForeground: Drawable? = null
+    private var lastScaleX = 1f
+    private var lastScaleY = 1f
+
+    fun isTelevision(context: Context): Boolean {
+        val uiMode = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val pm = context.packageManager
+        return uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+            pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+    }
+
+    fun install(activity: Activity) {
+        if (!isTelevision(activity)) return
+        val density = activity.resources.displayMetrics.density
+        activity.window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener { _, newFocus ->
+            clear()
+            if (newFocus != null) {
+                highlight(newFocus, density)
+            }
+        }
+    }
+
+    private fun highlight(view: View, density: Float) {
+        if (view is RecyclerView) return
+        val maxSide = (140 * density).toInt()
+        val small = view.width in 1..maxSide && view.height in 1..maxSide
+        val old = view.foreground
+        lastView = WeakReference(view)
+        lastForeground = old
+        lastScaleX = view.scaleX
+        lastScaleY = view.scaleY
+        val ring = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 10f * density
+            setColor(0x33FFFFFF)
+            setStroke(maxOf(2, (3 * density).toInt()), 0xFFFFC107.toInt())
+        }
+        view.foreground = if (old != null) LayerDrawable(arrayOf<Drawable>(old, ring)) else ring
+        if (small) {
+            view.animate().scaleX(lastScaleX * 1.15f).scaleY(lastScaleY * 1.15f).setDuration(100L).start()
+        }
+    }
+
+    private fun clear() {
+        val view = lastView?.get() ?: return
+        lastView = null
+        view.foreground = lastForeground
+        view.animate().cancel()
+        view.animate().scaleX(lastScaleX).scaleY(lastScaleY).setDuration(100L).start()
+    }
+}
+'''
+
+if TVFOCUS.exists() and "object TvFocus" in TVFOCUS.read_text(encoding="utf-8"):
+    TVFOCUS.write_text(TVFOCUS_SRC, encoding="utf-8")
+    print("TvFocus.kt actualizado.")
+else:
+    TVFOCUS.write_text(TVFOCUS_SRC, encoding="utf-8")
+    print("TvFocus.kt creado.")
+
 # ---------------------------------------------------------------- PlayerFragment
 src = PLAYER.read_text(encoding="utf-8")
 if "handleRemoteKey" in src:
     print("PlayerFragment ya tiene el parche; se omite.")
 else:
-    # 1) imports
     src = replace_once(
         src,
         "import android.view.Display\n",
         "import android.view.Display\nimport android.view.FocusFinder\nimport android.view.KeyEvent\n",
         "imports",
     )
-
-    # 2) preparar foco al crear la vista
     src = replace_once(
         src,
         "        eagerLoadStream()\n        with(binding) {",
@@ -46,7 +126,6 @@ else:
         "onViewCreated",
     )
 
-    # 3) lógica del control remoto
     remote_block = '''    // ---- Soporte de control remoto (D-pad) para Android TV ----
     private var remoteKeyConsumedDown = false
 
@@ -59,7 +138,7 @@ else:
             !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
     }
 
-    /** Hace enfocables los botones de los controles y les da un resaltado visible al enfocarse. */
+    /** Hace enfocables los botones de los controles (el resaltado lo dibuja TvFocus). */
     private fun setupRemoteFocus() {
         val b = _binding ?: return
         if (!isTelevisionDevice()) return
@@ -69,17 +148,9 @@ else:
                     prepareFocus(v.getChildAt(i))
                 }
             }
-            if (v is TimeBar) {
+            if (v is TimeBar || v is android.widget.ImageButton || v is android.widget.Button || v.isClickable) {
                 v.isFocusable = true
                 v.isFocusableInTouchMode = true
-            } else if (v is android.widget.ImageButton || v is android.widget.Button || v.isClickable) {
-                v.isFocusable = true
-                v.isFocusableInTouchMode = true
-                v.setOnFocusChangeListener { view, hasFocus ->
-                    val scale = if (hasFocus) 1.3f else 1f
-                    view.animate().cancel()
-                    view.animate().scaleX(scale).scaleY(scale).setDuration(100L).start()
-                }
             }
         }
         prepareFocus(b.playerControls.root)
@@ -113,7 +184,6 @@ else:
 
         val controls: ViewGroup = b.playerControls.root
         if (!controls.isVisible) {
-            // Primera tecla: mostrar los controles y enfocar play/pausa.
             showController(force = true)
             if (!b.playerControls.playPause.requestFocus()) {
                 controls.requestFocus()
@@ -122,7 +192,6 @@ else:
             return true
         }
 
-        // Mantener los controles en pantalla mientras se navega.
         rescheduleHideController()
         val focused = controls.findFocus()
         if (focused == null) {
@@ -133,13 +202,11 @@ else:
             return true
         }
         if (isSelect) {
-            // Deja que el botón enfocado reciba el clic normalmente.
             return false
         }
         if (focused is TimeBar &&
             (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)
         ) {
-            // La barra de progreso avanza/retrocede sola con izquierda/derecha.
             return false
         }
         val direction = when (code) {
@@ -177,12 +244,23 @@ else:
     )
     main = replace_once(
         main,
+        "import com.xtrakick.app.ui.player.IvsPlayerFragment\n",
+        "import com.xtrakick.app.ui.common.TvFocus\nimport com.xtrakick.app.ui.player.IvsPlayerFragment\n",
+        "main tvfocus import",
+    )
+    main = replace_once(
+        main,
         "    override fun onCreate(savedInstanceState: Bundle?) {",
         '''    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (playerFragment?.handleRemoteKey(event) == true) {
             return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        TvFocus.install(this)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {''',
